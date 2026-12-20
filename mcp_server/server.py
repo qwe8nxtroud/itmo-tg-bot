@@ -18,11 +18,11 @@ from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field, StringConstraints
 
-from mcp_server import trust
+from mcp_server import materials, trust
 from mcp_server.errors import ToolFailure
 from mcp_server.reminders import ReminderResult, ReminderStore
 from mcp_server.schedule import DATE_PATTERN, DaySchedule, ScheduleSource, parse_schedule_date
-from mcp_server.weather import OpenMeteoWeather, WeatherResult
+from mcp_server.weather import Location, OpenMeteoWeather, WeatherResult
 
 logger = logging.getLogger("mcp_server")
 
@@ -79,6 +79,8 @@ def build_server(deps: ServerDeps, *, lifespan=None) -> MCPServer:
                 "запятую: «Тбилиси, Грузия»."
             ),
         ],
+        latitude: Annotated[float | None, Field(ge=-90, le=90)] = None,
+        longitude: Annotated[float | None, Field(ge=-180, le=180)] = None,
     ) -> WeatherResult:
         """Текущая погода в городе.
 
@@ -87,7 +89,33 @@ def build_server(deps: ServerDeps, *, lifespan=None) -> MCPServer:
         несколько одноимённых городов, вернёт status=ambiguous и варианты для выбора.
         """
         try:
+            if (latitude is None) != (longitude is None):
+                raise ToolFailure("invalid_arguments", "Передайте обе координаты или ни одной.")
+            if latitude is not None and longitude is not None:
+                return await deps.weather.at_location(
+                    Location(
+                        name=city,
+                        country="—",
+                        admin1=None,
+                        latitude=latitude,
+                        longitude=longitude,
+                        timezone="UTC",
+                    )
+                )
             return await deps.weather.current(city)
+        except ToolFailure as failure:
+            raise ToolError(failure.to_json()) from None
+
+    @mcp.tool(annotations=ToolAnnotations(title="Учебные материалы", readOnlyHint=True))
+    def search_materials(
+        query: Annotated[
+            str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
+        ],
+        limit: Annotated[int, Field(ge=1, le=5)] = 5,
+    ) -> materials.MaterialSearch:
+        """Ищет учебные материалы по запросу и возвращает выдержки со ссылками на источники."""
+        try:
+            return materials.search(query, limit)
         except ToolFailure as failure:
             raise ToolError(failure.to_json()) from None
 
@@ -198,6 +226,19 @@ def build_server(deps: ServerDeps, *, lifespan=None) -> MCPServer:
         except ToolFailure as failure:
             raise ResourceError(failure.to_json()) from None
         return json.dumps(week.model_dump(), ensure_ascii=False)
+
+    @mcp.resource(
+        "materials://catalog",
+        name="materials-catalog",
+        title="Каталог материалов",
+        description="Список доступных учебных документов и источников.",
+        mime_type="application/json",
+    )
+    def materials_catalog() -> str:
+        try:
+            return materials.catalog().model_dump_json()
+        except ToolFailure as failure:
+            raise ResourceError(failure.to_json()) from None
 
     # Схемы публикуются строгими: клиент и модель видят, что лишние поля запрещены.
     for tool in mcp._tool_manager.list_tools():

@@ -78,11 +78,14 @@ async def test_tools_lists_discovered_tools(make_env):
     assert reply.text == (
         "Доступные инструменты:\n"
         "• get_weather — текущая погода в городе (чтение)\n"
+        "• search_materials — ищет учебные материалы по запросу и возвращает выдержки "
+        "со ссылками на источники (чтение)\n"
         "• get_schedule — занятия на выбранную дату (чтение)\n"
         "• add_reminder — создание напоминания (изменение, нужно подтверждение)\n\n"
         "Ресурсы:\n"
         "• schedule://current-week — занятия с понедельника по воскресенье текущей недели, "
-        "по датам (/week)"
+        "по датам (/week)\n"
+        "• materials://catalog — список доступных учебных документов и источников"
     )
 
 
@@ -117,6 +120,7 @@ async def test_why_before_and_after_request(make_env):
     env = await make_env(
         call("get_weather", {"city": "Санкт-Петербург"}, comment="нужны актуальные данные"),
         text("12,5 °C"),
+        target="lifestyle",
     )
     chat = Chatter(env)
     assert (await chat.send("/why"))[0].text == "Вы ещё не отправляли запросов агенту."
@@ -132,7 +136,7 @@ async def test_why_before_and_after_request(make_env):
         "Проверка: пройдена",
         "Выполнение: успешно",
     ]
-    assert lines[-1] == "Причина: нужны актуальные данные"
+    assert lines[-1] == "Причина: нужны данные инструмента: текущая погода в городе"
     assert "Роль:" not in why.text and str(ALICE) not in why.text
 
 

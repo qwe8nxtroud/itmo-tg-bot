@@ -27,6 +27,9 @@ async def render() -> str:
         tools = (await client.list_tools()).tools
         resources = (await client.list_resources()).resources
         examples = {
+            "search_materials": (
+                await client.call_tool("search_materials", {"query": "MCP", "limit": 1})
+            ).structured_content,
             "get_weather": (
                 await client.call_tool("get_weather", {"city": "Санкт-Петербург"})
             ).structured_content,
@@ -35,6 +38,7 @@ async def render() -> str:
             ).structured_content,
         }
         week = json.loads((await client.read_resource("schedule://current-week")).contents[0].text)
+        catalog = json.loads((await client.read_resource("materials://catalog")).contents[0].text)
         refused = await client.call_tool(
             "add_reminder", {"text": "проверка", "remind_at": "2026-10-13T18:30:00+03:00"}
         )
@@ -100,6 +104,10 @@ async def render() -> str:
         _json(
             {**{key: week[key] for key in week if key != "days"}, "days": [week["days"][0], "…"]}
         ),
+        "",
+        "Содержимое каталога `materials://catalog`",
+        "",
+        _json(catalog),
         "",
         "## Ошибки",
         "",

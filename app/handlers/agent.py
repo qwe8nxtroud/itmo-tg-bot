@@ -118,11 +118,13 @@ async def on_action_button(
     # Telegram ждёт ответа на нажатие недолго, а MCP-вызов может занять секунды.
     with contextlib.suppress(TelegramBadRequest):
         await callback.answer()
+    if callback_data.decision not in {"ok", "no"}:
+        return
     handle = agent.confirm if callback_data.decision == "ok" else agent.cancel
     try:
         reply = await handle(action_id, user_id=user_id, chat_id=chat_id, request_id=request_id)
     except Exception:
-        logger.exception("Кнопка %s: не удалось обработать нажатие", request_id)
+        logger.error("Кнопка %s: не удалось обработать нажатие", request_id)
         await callback.message.answer(BUTTON_ERROR_TEXT, parse_mode=None)
         return
     if reply.action is None:
@@ -130,3 +132,9 @@ async def on_action_button(
         with contextlib.suppress(TelegramBadRequest):
             await callback.message.edit_reply_markup(reply_markup=None)
     await callback.message.answer(text=reply.text, parse_mode=None)
+
+
+@router.message(Command("trace"))
+async def on_trace(message: Message, command: CommandObject, agent: Agent) -> None:
+    text = await agent.trace_text(message.from_user.id, (command.args or "").strip())
+    await message.answer(text, parse_mode=None)

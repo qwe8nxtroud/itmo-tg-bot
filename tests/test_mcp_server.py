@@ -33,14 +33,14 @@ def signed_meta(arguments: dict, *, owner=OWNER, action_id=None, clock=None, sec
     return {trust.META_KEY: token}
 
 
-async def test_discovery_lists_three_tools_with_strict_schemas_and_resource():
+async def test_discovery_lists_four_tools_with_strict_schemas_and_resources():
     server, _ = build_test_server()
     async with Client(server) as client:
         # Act
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
         resources = (await client.list_resources()).resources
     # Assert
-    assert set(tools) == {"get_weather", "get_schedule", "add_reminder"}
+    assert set(tools) == {"get_weather", "get_schedule", "add_reminder", "search_materials"}
     for tool in tools.values():
         assert tool.input_schema["additionalProperties"] is False
         assert tool.output_schema["type"] == "object"
@@ -52,7 +52,8 @@ async def test_discovery_lists_three_tools_with_strict_schemas_and_resource():
     assert tools["get_weather"].annotations.read_only_hint is True
     assert tools["add_reminder"].annotations.read_only_hint is False
     assert [(str(r.uri), r.mime_type) for r in resources] == [
-        ("schedule://current-week", "application/json")
+        ("schedule://current-week", "application/json"),
+        ("materials://catalog", "application/json"),
     ]
 
 

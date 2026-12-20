@@ -37,6 +37,7 @@ async def test_discovery_builds_specs_from_server(gateway_for):
     assert gateway.available
     assert {name: spec.read_only for name, spec in gateway.tools.items()} == {
         "get_weather": True,
+        "search_materials": True,
         "get_schedule": True,
         "add_reminder": False,
     }
@@ -44,7 +45,7 @@ async def test_discovery_builds_specs_from_server(gateway_for):
     assert function["function"]["name"] == "get_schedule"
     assert function["function"]["parameters"]["additionalProperties"] is False
     assert gateway.tools["get_weather"].summary == "Текущая погода в городе"
-    assert list(gateway.resources) == ["schedule://current-week"]
+    assert list(gateway.resources) == ["schedule://current-week", "materials://catalog"]
 
 
 async def test_call_returns_structured_data(gateway_for):
@@ -143,7 +144,7 @@ async def test_real_stdio_server_process(gateway_for):
         cwd=str(ROOT),
     )
     gateway = await gateway_for(target)
-    assert set(gateway.tools) == {"get_weather", "get_schedule", "add_reminder"}
+    assert set(gateway.tools) == {"get_weather", "get_schedule", "add_reminder", "search_materials"}
     week = await gateway.read_resource("schedule://current-week")
     assert len(week["days"]) == 7
     with pytest.raises(ToolCallError) as error:

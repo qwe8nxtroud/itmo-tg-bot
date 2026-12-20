@@ -156,7 +156,7 @@ class OpenMeteoWeather:
     def __init__(self, fetcher: JsonFetcher) -> None:
         self._fetcher = fetcher
 
-    async def current(self, query: str) -> WeatherResult:
+    async def places(self, query: str) -> list[dict]:
         name, *hints = [part.strip() for part in query.split(",") if part.strip()] or [""]
         places = _parse_places(
             await self._fetcher.get_json(
@@ -166,6 +166,21 @@ class OpenMeteoWeather:
         places = _filter_places(places, name, hints)
         if not places:
             raise ToolFailure("city_not_found", "Город не найден. Проверьте название.")
+        return places
+
+    async def resolve(self, query: str) -> Location:
+        places = await self.places(query)
+        chosen = _choose(places)
+        if chosen is None:
+            variants = "; ".join(
+                f"{p['name']}, {p['country']}, {p['admin1'] or '—'}"
+                for p in places[:MAX_CANDIDATES]
+            )
+            raise ToolFailure("city_ambiguous", f"Уточните город и регион. Варианты: {variants}")
+        return Location(**{key: chosen[key] for key in Location.model_fields})
+
+    async def current(self, query: str) -> WeatherResult:
+        places = await self.places(query)
         chosen = _choose(places)
         if chosen is None:
             return WeatherResult(
@@ -176,21 +191,23 @@ class OpenMeteoWeather:
                     for p in places[:MAX_CANDIDATES]
                 ],
             )
+        return await self.at_location(
+            Location(**{key: chosen[key] for key in Location.model_fields})
+        )
+
+    async def at_location(self, location: Location) -> WeatherResult:
         body = await self._fetcher.get_json(
             FORECAST_URL,
             {
-                "latitude": str(chosen["latitude"]),
-                "longitude": str(chosen["longitude"]),
+                "latitude": str(location.latitude),
+                "longitude": str(location.longitude),
                 "current": "temperature_2m,weather_code,wind_speed_10m",
                 "timezone": "auto",
                 "wind_speed_unit": "ms",
             },
         )
         return WeatherResult(
-            status="ok",
-            source=SOURCE,
-            location=Location(**{key: chosen[key] for key in Location.model_fields}),
-            current=_parse_current(body),
+            status="ok", source=SOURCE, location=location, current=_parse_current(body)
         )
 
 
@@ -296,3 +313,19 @@ def _parse_current(body: object) -> CurrentWeather:
         observed_at=observed.isoformat(),
         timezone=zone,
     )
+
+
+async def resolve_city(query: str) -> dict:
+    """Геокодирует город перед подтверждением пользователем."""
+    fetcher = HttpJsonFetcher(timeout=5, retries=1)
+    try:
+        location = await OpenMeteoWeather(fetcher).resolve(query)
+        return {
+            "name": location.name,
+            "country": location.country,
+            "region": location.admin1,
+            "latitude": location.latitude,
+            "longitude": location.longitude,
+        }
+    finally:
+        await fetcher.close()

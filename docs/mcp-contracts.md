@@ -11,6 +11,7 @@
 | Инструмент | Назначение | Аннотации |
 |---|---|---|
 | `get_weather` | Текущая погода в городе. | `title: "Погода"`, `readOnlyHint: true`, `openWorldHint: true` |
+| `search_materials` | Ищет учебные материалы по запросу и возвращает выдержки со ссылками на источники. | `title: "Учебные материалы"`, `readOnlyHint: true` |
 | `get_schedule` | Занятия на выбранную дату. | `title: "Расписание"`, `readOnlyHint: true` |
 | `add_reminder` | Создание напоминания. | `title: "Напоминание"`, `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false` |
 
@@ -34,6 +35,34 @@
       "minLength": 1,
       "title": "City",
       "type": "string"
+    },
+    "latitude": {
+      "anyOf": [
+        {
+          "maximum": 90,
+          "minimum": -90,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Latitude"
+    },
+    "longitude": {
+      "anyOf": [
+        {
+          "maximum": 180,
+          "minimum": -180,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Longitude"
     }
   },
   "required": [
@@ -257,6 +286,101 @@
 }
 ```
 
+### `search_materials`
+
+Ищет учебные материалы по запросу и возвращает выдержки со ссылками на источники.
+
+**inputSchema**
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "query": {
+      "maxLength": 500,
+      "minLength": 1,
+      "title": "Query",
+      "type": "string"
+    },
+    "limit": {
+      "default": 5,
+      "maximum": 5,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "title": "search_materialsArguments",
+  "additionalProperties": false
+}
+```
+
+**outputSchema**
+
+```json
+{
+  "$defs": {
+    "MaterialMatch": {
+      "properties": {
+        "document_id": {
+          "title": "Document Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "source": {
+          "title": "Source",
+          "type": "string"
+        },
+        "excerpt": {
+          "title": "Excerpt",
+          "type": "string"
+        }
+      },
+      "required": [
+        "document_id",
+        "title",
+        "source",
+        "excerpt"
+      ],
+      "title": "MaterialMatch",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "matches": {
+      "items": {
+        "$ref": "#/$defs/MaterialMatch"
+      },
+      "title": "Matches",
+      "type": "array"
+    }
+  },
+  "title": "MaterialSearch",
+  "type": "object"
+}
+```
+
+**Пример `structuredContent`**
+
+```json
+{
+  "matches": [
+    {
+      "document_id": "mcp",
+      "title": "Протокол MCP",
+      "source": "docs/labs-guide.md#архитектура-mcp",
+      "excerpt": "MCP связывает приложение с внешними инструментами и ресурсами через стандартный протокол. Инструменты выполняют операции, а ресурсы предоставляют данные по URI. Клиент обнаруживает возможности сервера и проверяет схемы."
+    }
+  ]
+}
+```
+
 ### `get_schedule`
 
 Занятия на выбранную дату.
@@ -461,6 +585,7 @@ Error executing tool add_reminder: {"code": "untrusted_context", "message": "В�
 | URI | Имя | MIME | Описание |
 |---|---|---|---|
 | `schedule://current-week` | current-week | `application/json` | Занятия с понедельника по воскресенье текущей недели, по датам. |
+| `materials://catalog` | materials-catalog | `application/json` | Список доступных учебных документов и источников. |
 
 Пример содержимого `schedule://current-week` (первый день недели и поля верхнего уровня):
 
@@ -483,6 +608,45 @@ Error executing tool add_reminder: {"code": "untrusted_context", "message": "В�
       ]
     },
     "…"
+  ]
+}
+```
+
+Содержимое каталога `materials://catalog`
+
+```json
+{
+  "documents": [
+    {
+      "document_id": "mcp",
+      "title": "Протокол MCP",
+      "source": "docs/labs-guide.md#архитектура-mcp"
+    },
+    {
+      "document_id": "context",
+      "title": "Контекстное окно",
+      "source": "docs/labs-guide.md#краткие-теоретические-сведения"
+    },
+    {
+      "document_id": "structured",
+      "title": "Структурированный вывод",
+      "source": "docs/labs-guide.md#валидация-аргументов-и-результатов"
+    },
+    {
+      "document_id": "idempotency",
+      "title": "Идемпотентность",
+      "source": "docs/labs-guide.md#пропущенные-запуски-и-идемпотентность"
+    },
+    {
+      "document_id": "routing",
+      "title": "Маршрутизация агентов",
+      "source": "docs/labs-guide.md#паттерн-routersupervisor"
+    },
+    {
+      "document_id": "privacy",
+      "title": "Полномочия агента",
+      "source": "docs/labs-guide.md#инъекция-инструкций-и-полномочия-агента"
+    }
   ]
 }
 ```

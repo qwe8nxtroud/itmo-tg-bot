@@ -29,8 +29,22 @@ class FakeStorage:
         self.timezones: dict[int, str] = {}
         self.actions: dict[uuid.UUID, PendingAction] = {}
         self.action_sources: dict[tuple[int, int], uuid.UUID] = {}
+        self.traces = []
         self.events: dict[int, list[AgentEvent]] = {}
         self.updated_at: dict[uuid.UUID, datetime] = {}
+
+    async def save_trace(self, trace):
+        self.traces.append(trace)
+
+    async def get_trace(self, user_id, trace_id):
+        return next(
+            (
+                t
+                for t in reversed(self.traces)
+                if t.owner_id == user_id and (trace_id is None or t.id == trace_id)
+            ),
+            None,
+        )
 
     async def init_schema(self) -> None:
         pass
@@ -69,7 +83,17 @@ class FakeStorage:
         self.timezones[user_id] = timezone
 
     async def prepare_action(
-        self, *, user_id, chat_id, source_message_id, tool, arguments, timezone, now, ttl
+        self,
+        *,
+        user_id,
+        chat_id,
+        source_message_id,
+        tool,
+        arguments,
+        timezone,
+        now,
+        ttl,
+        authorized_route=None,
     ) -> tuple[PendingAction, bool]:
         existing = self.action_sources.get((chat_id, source_message_id))
         if existing is not None:
@@ -83,6 +107,7 @@ class FakeStorage:
             timezone=timezone,
             status="pending",
             expires_at=now + ttl,
+            authorized_route=authorized_route,
         )
         for other in list(self.actions.values()):
             if other.user_id == user_id and other.status == "pending":
@@ -199,6 +224,9 @@ class FakeWeather:
     def __init__(self, result: WeatherResult | ToolFailure | None = None) -> None:
         self.result = result or weather_ok()
         self.queries: list[str] = []
+
+    async def at_location(self, place):
+        return await self.current(place.name)
 
     async def current(self, query: str) -> WeatherResult:
         self.queries.append(query)

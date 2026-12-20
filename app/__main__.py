@@ -8,15 +8,19 @@ from aiohttp_socks import ProxyConnector
 
 from app.agent import Agent
 from app.assistant import Assistant
+from app.briefing import BriefingService
 from app.config import ConfigError, Settings
 from app.db import create_pool
 from app.handlers.agent import router as agent_router
 from app.handlers.dialog import BOT_COMMANDS
 from app.handlers.dialog import router as dialog_router
+from app.handlers.notifications import router as notifications_router
 from app.health import HealthState, start_health_server
 from app.llm import LLMClient
 from app.logging_setup import configure_logging
 from app.mcp_client import McpGateway
+from app.notification_store import NotificationStore
+from app.notifications import NotificationWorker
 from app.storage import Storage
 from app.telegram import create_bot
 
@@ -35,6 +39,7 @@ async def run(settings: Settings) -> None:
     runner = None
     llm_session = None
     gateway = None
+    worker_task = None
     try:
         state.pool = await create_pool(settings)
         logger.info("PostgreSQL подключён: SELECT 1 выполнен.")
@@ -70,6 +75,7 @@ async def run(settings: Settings) -> None:
         # без инструментов и пытается переподключиться в фоне.
         gateway = McpGateway.for_settings(settings)
         await gateway.start()
+        notifications = NotificationStore(state.pool)
         agent = Agent(
             assistant,
             storage,
@@ -79,31 +85,44 @@ async def run(settings: Settings) -> None:
             history_max_messages=settings.history_max_messages,
             history_max_chars=settings.history_max_chars,
             default_timezone=settings.default_timezone,
+            notifications=notifications,
         )
         async with asyncio.timeout(30):
             await bot.set_my_commands(BOT_COMMANDS)
         dispatcher = Dispatcher()
         # Команды агента раньше общего обработчика неизвестных команд и текста.
         dispatcher.include_router(agent_router)
+        dispatcher.include_router(notifications_router)
         dispatcher.include_router(dialog_router)
         runner = await start_health_server(state, settings.health_port)
+        briefing = BriefingService(gateway, notifications)
+        worker = NotificationWorker(notifications, bot.send_message, briefing.build)
+        worker_task = asyncio.create_task(worker.run(), name="notification-worker")
         state.polling_task = asyncio.create_task(
             dispatcher.start_polling(
                 bot,
                 db=state.pool,
                 assistant=assistant,
                 agent=agent,
+                notifications=notifications,
                 allowed_updates=dispatcher.resolve_used_update_types(),
                 close_bot_session=False,
             )
         )
         state.initialized = True
-        await state.polling_task
+        done, _ = await asyncio.wait(
+            {state.polling_task, worker_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in done:
+            await task
     finally:
         state.initialized = False
         if state.polling_task and not state.polling_task.done():
             state.polling_task.cancel()
             await asyncio.gather(state.polling_task, return_exceptions=True)
+        if worker_task:
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
         if runner:
             await runner.cleanup()
         if gateway:

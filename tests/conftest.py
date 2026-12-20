@@ -1,18 +1,24 @@
 """Общие фикстуры: агент с настоящим MCP-сервером в памяти и фейковыми границами."""
 
 import json
+import os
 import secrets
 import socket
 import time
 import uuid
 from dataclasses import dataclass
+from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
+import asyncpg
 import pytest
 
 from app.agent import Agent, AgentRequest
 from app.assistant import Assistant
 from app.config import Settings
+from app.contracts import RouteDecision
 from app.mcp_client import McpGateway
+from mcp_server.reminders import PgConfig
 from scripts.common import CommandError, run_command
 from tests.fakes import (
     TRUST_SECRET,
@@ -67,6 +73,7 @@ async def make_env():
         reminders=None,
         timezone="Europe/Moscow",
         connect=True,
+        target="schedule",
     ) -> Env:
         clock = Clock()
         weather = weather or FakeWeather()
@@ -94,6 +101,11 @@ async def make_env():
             history_max_chars=12000,
             clock=clock,
         )
+        # Тесты ЛР2 подменяют только выбор специалиста. Для сквозного теста target=None.
+        if target is not None:
+            agent.router.decide = AsyncMock(
+                return_value=RouteDecision(target=target, confidence=1.0)
+            )
         return Env(agent, llm, storage, weather, reminders, clock, gateway)
 
     yield make
@@ -163,3 +175,47 @@ def database():
             docker("rm", "-f", name)
         finally:
             docker("volume", "rm", volume)
+
+
+@pytest.fixture
+async def pg_config(request) -> PgConfig:
+    """Пустая база: временная на готовом сервере или в собственном контейнере."""
+    dsn = os.environ.get("TEST_POSTGRES_DSN")
+    if not dsn:
+        settings, *_ = request.getfixturevalue("database")
+        yield PgConfig(
+            settings.postgres_host,
+            settings.postgres_port,
+            settings.postgres_db,
+            settings.postgres_user,
+            settings.postgres_password,
+        )
+        return
+    parts = urlsplit(dsn)
+    name = "itmo_lab_" + secrets.token_hex(4)
+    admin = await asyncpg.connect(dsn)
+    await admin.execute(f'CREATE DATABASE "{name}"')
+    try:
+        yield PgConfig(
+            parts.hostname, parts.port or 5432, name, parts.username, parts.password or ""
+        )
+    finally:
+        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+        await admin.close()
+
+
+@pytest.fixture
+async def pool(pg_config):
+    pool = await asyncpg.create_pool(
+        host=pg_config.host,
+        port=pg_config.port,
+        database=pg_config.database,
+        user=pg_config.user,
+        password=pg_config.password,
+        min_size=1,
+        max_size=10,
+    )
+    try:
+        yield pool
+    finally:
+        await pool.close()

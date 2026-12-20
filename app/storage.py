@@ -8,6 +8,8 @@ from pathlib import Path
 
 import asyncpg
 
+from app.tracing import Span, Trace
+
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 # Произвольная константа: блокировка не даёт двум экземплярам применять миграции одновременно.
 _MIGRATION_LOCK = 724_001
@@ -44,6 +46,7 @@ class PendingAction:
     expires_at: datetime
     result: dict | None = None
     confirmed_at: datetime | None = None
+    authorized_route: str | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +176,7 @@ class Storage:
         timezone: str,
         now: datetime,
         ttl: timedelta,
+        authorized_route: str | None = None,
     ) -> tuple[PendingAction, bool]:
         """Создаёт действие для сообщения или возвращает уже созданное (повтор update).
 
@@ -189,8 +193,8 @@ class Storage:
             )
             row = await connection.fetchrow(
                 "INSERT INTO pending_actions (id, user_id, chat_id, source_message_id, tool, "
-                "arguments, timezone, status, created_at, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, 'pending', $8, $9) "
+                "arguments, timezone, status, created_at, expires_at, authorized_route) "
+                "VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, 'pending', $8, $9, $10) "
                 "ON CONFLICT (chat_id, source_message_id) DO NOTHING RETURNING *",
                 uuid.uuid4(),
                 user_id,
@@ -201,6 +205,7 @@ class Storage:
                 timezone,
                 now,
                 now + ttl,
+                authorized_route,
             )
             if row is None:
                 row = await connection.fetchrow(
@@ -329,6 +334,68 @@ class Storage:
             tool_calls=row["tool_calls"],
         )
 
+    async def save_trace(self, trace: Trace) -> None:
+        async with self._pool.acquire() as db, db.transaction():
+            await db.execute(
+                "INSERT INTO traces(id,request_id,owner_id,started_at,target,confidence) "
+                "VALUES($1,$2,$3,$4,$5,$6)",
+                trace.id,
+                trace.request_id,
+                trace.owner_id,
+                trace.started_at,
+                trace.target,
+                trace.confidence,
+            )
+            await db.executemany(
+                "INSERT INTO trace_spans(trace_id,position,component,operation,started_at,"
+                "duration_ms,status,tool_name,model_name,input_tokens,output_tokens,error_code) "
+                "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                [
+                    (
+                        trace.id,
+                        i,
+                        s.component,
+                        s.operation,
+                        s.started_at,
+                        s.duration_ms,
+                        s.status,
+                        s.tool_name,
+                        s.model_name,
+                        s.input_tokens,
+                        s.output_tokens,
+                        s.error_code,
+                    )
+                    for i, s in enumerate(trace.spans)
+                ],
+            )
+            await db.execute(
+                "DELETE FROM traces WHERE id IN (SELECT id FROM traces WHERE owner_id=$1 "
+                "ORDER BY started_at DESC, id DESC OFFSET 100)",
+                trace.owner_id,
+            )
+
+    async def get_trace(self, user_id: int, trace_id: uuid.UUID | None) -> Trace | None:
+        rows = await self._pool.fetch(
+            "WITH mine AS (SELECT * FROM traces WHERE owner_id=$1 "
+            "AND ($2::uuid IS NULL OR id=$2) ORDER BY started_at DESC,id DESC LIMIT 1) "
+            "SELECT t.id,t.request_id,t.started_at AS created,t.target,t.confidence,s.* "
+            "FROM mine t JOIN trace_spans s ON s.trace_id=t.id ORDER BY s.position",
+            user_id,
+            trace_id,
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return Trace(
+            owner_id=user_id,
+            id=row["id"],
+            request_id=row["request_id"],
+            started_at=row["created"],
+            target=row["target"],
+            confidence=row["confidence"],
+            spans=[Span(**{key: r[key] for key in Span.__dataclass_fields__}) for r in rows],
+        )
+
 
 def _action(row: asyncpg.Record) -> PendingAction:
     result = row["result"]
@@ -343,6 +410,7 @@ def _action(row: asyncpg.Record) -> PendingAction:
         expires_at=row["expires_at"],
         result=None if result is None else json.loads(result),
         confirmed_at=row["confirmed_at"],
+        authorized_route=row["authorized_route"],
     )
 
 

@@ -8,26 +8,35 @@
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from pydantic import ValidationError
+
+from app.access import WEEK, Access
 from app.assistant import Assistant, build_messages
-from app.llm import LLMClient, LLMError, LLMResponse
+from app.contracts import AgentResult, EmptyFacts, RouteDecision, SpecialistRequest
+from app.llm import LLMClient, LLMError, ToolCall
 from app.mcp_client import McpGateway, ToolCallError, ToolSpec
-from app.presenters import confirmation_text, reminder_created_text, tool_result_text
+from app.notification_store import NotificationStore
+from app.presenters import confirmation_text, reminder_created_text, tool_result_text, weather_text
 from app.prompts import AGENT
+from app.routing import CLARIFICATION, MIN_CONFIDENCE, PROTECTED, Router, reminder_intent
+from app.specialists import KnowledgeAgent, LifestyleAgent, ScheduleAgent, checked
 from app.storage import AgentEvent, PendingAction, Storage
 from app.timezones import format_offset, normalize_timezone, zone
 from app.tool_args import ArgumentError, neutralize, parse_arguments, summarize, validate_arguments
+from app.tracing import Trace, recording, span
 from mcp_server import trust
 
 logger = logging.getLogger("app.agent")
 
 CLARIFY = "ask_clarification"
-WEEK_RESOURCE = "schedule://current-week"
+WEEK_RESOURCE = WEEK
 CLARIFY_TOOL = {
     "type": "function",
     "function": {
@@ -110,6 +119,7 @@ class _Trace:
     execution: str = "не требовалось"
     reason: str | None = None
     tool_calls: int = 0
+    facts: object = field(default_factory=EmptyFacts)
 
 
 class Agent:
@@ -127,7 +137,13 @@ class Agent:
         confirmation_ttl: timedelta = timedelta(minutes=5),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         default_timezone: str = "Europe/Moscow",
+        notifications: NotificationStore | None = None,
     ) -> None:
+        self.router = Router(llm)
+        self.schedule = ScheduleAgent()
+        self.knowledge = KnowledgeAgent()
+        self.lifestyle = LifestyleAgent()
+        self.notifications = notifications
         self._assistant = assistant
         self._storage = storage
         self._llm = llm
@@ -145,15 +161,31 @@ class Agent:
     # --- Сообщение пользователя -----------------------------------------------------
 
     async def reply(self, request: AgentRequest) -> AgentReply:
+        operation = Trace(request.user_id)
+        try:
+            with recording(operation):
+                return await self._reply(request, operation)
+        finally:
+            await operation.save(self._storage)
+
+    async def _reply(self, request: AgentRequest, operation: Trace) -> AgentReply:
         settings = await self._assistant.get_settings(request.chat_id)
         if settings.mode != AGENT.command:
             # Режимы ЛР1 работают как прежде, без инструментов.
-            return AgentReply(await self._assistant.answer(request.chat_id, request.text))
+            with span("dialog", settings.mode):
+                return AgentReply(await self._assistant.answer(request.chat_id, request.text))
         started = time.monotonic()
         trace = _Trace()
         timezone = await self._storage.get_timezone(request.user_id)
         try:
-            reply = await self._run(request, timezone, trace)
+            reply = await self._dispatch(request, timezone, trace, operation)
+        except ToolCallError as exc:
+            trace.action, trace.execution = "error", f"ошибка ({exc.code})"
+            reply = AgentReply(TOOL_FAILED_TEXT.format(message=exc.message))
+        except (ValidationError, KeyError, TypeError) as exc:
+            logger.warning("Некорректный результат специалиста (%s)", type(exc).__name__)
+            trace.action, trace.execution = "error", "ошибка контракта"
+            reply = AgentReply("Не получилось проверить ответ. Попробуйте позже.")
         except LLMError as exc:
             trace.action, trace.execution = "error", f"ошибка модели ({type(exc).__name__})"
             raise
@@ -164,29 +196,131 @@ class Agent:
         )
         return reply
 
-    async def _run(self, request: AgentRequest, timezone: str | None, trace: _Trace) -> AgentReply:
+    async def _dispatch(
+        self, request: AgentRequest, timezone: str | None, trace: _Trace, operation: Trace
+    ) -> AgentReply:
+        history = await self._storage.get_history(request.chat_id, limit=self._history_max_messages)
+        previous = next((h.content for h in reversed(history) if h.role == "user"), "")
+        if PROTECTED.search(request.text):
+            with span("supervisor", "guard") as stage:
+                stage.fail("protected_request")
+                trace.action, trace.execution = "rejected", "отклонён защищённый запрос"
+                return AgentReply(PROMPT_LEAK_TEXT)
+        raw = await self.router.decide(request.text, previous)
+        with span("supervisor", "validate_route") as stage:
+            try:
+                route = RouteDecision.model_validate(raw)
+            except ValidationError:
+                stage.fail("invalid_route")
+                route = RouteDecision(target="clarify", confidence=0.0)
+            target = route.target if route.confidence >= MIN_CONFIDENCE else "clarify"
+            operation.target, operation.confidence = target, route.confidence
+            if target == "clarify":
+                trace.action, trace.reason = "clarify", "нужно уточнить задачу"
+                stage.status = "needs_clarification"
+                return AgentReply(CLARIFICATION)
+        context = SpecialistRequest(
+            request_id=operation.request_id,
+            trace_id=operation.id,
+            actor_id=request.user_id,
+            text=request.text,
+            intent="user_query",
+            occurred_at=self.now(),
+            timezone=timezone or self.default_timezone,
+        )
+        access = Access(self.gateway, target)
+        pending = None
+        with span(target, "answer") as stage:
+            try:
+                if target == "knowledge":
+                    result = await self.knowledge.answer(context, access)
+                elif (
+                    target == "schedule"
+                    and re.search(r"недел", context.text, re.I)
+                    and not reminder_intent(context.text, previous)
+                    and not re.search(r"следующ|прошл", context.text, re.I)
+                ):
+                    result = await self.schedule.week(access)
+                elif target == "lifestyle" and (city := await self._home_city(context)):
+                    result = await self.lifestyle.home(access, city)
+                else:
+                    writable = target == "schedule" and reminder_intent(context.text, previous)
+                    answer = await self._run(request, timezone, trace, access, history, writable)
+                    pending = answer.action
+                    status = {
+                        "clarify": "needs_clarification",
+                        "error": "failed",
+                        "limit_exceeded": "failed",
+                        "rejected": "failed",
+                    }.get(trace.action, "success")
+                    result = AgentResult(
+                        status=status,
+                        message=answer.text,
+                        facts=trace.facts,
+                        used_tools=tuple(access.called),
+                        error_code="rejected" if status == "failed" else None,
+                    )
+                result = AgentResult.model_validate(result)
+                if result.facts.kind not in ("empty", target) or result.used_tools != tuple(
+                    access.called
+                ):
+                    stage.fail("invalid_result")
+                    raise ToolCallError("bad_result", "Неверные данные специалиста.")
+                stage.status = result.status
+                if trace.action == "respond" and access.called:
+                    trace.action, trace.execution = "call_tool", "успешно"
+                    trace.validation = "пройдена"
+                if result.facts.kind == "schedule" and not access.called:
+                    trace.reason = "использован ресурс расписания на неделю"
+                return AgentReply(result.message, pending)
+            finally:
+                if access.called:
+                    trace.tool_calls = len(access.called)
+                    trace.tools = access.called
+
+    async def _home_city(self, request: SpecialistRequest) -> dict | None:
+        if self.notifications is None:
+            return None
+        # Явно названный город обрабатывается обычным выбором аргументов get_weather.
+        text = request.text.casefold().replace("ё", "е")
+        home = re.search(r"моем городе|у меня|за окном|здесь|на улице", text)
+        if not home and re.search(r"\b(?:в|во|для|по)\s+(?!городе|связи)\w+", text):
+            return None
+        profile = await self.notifications.get_settings(request.actor_id)
+        return profile.get("city") if profile else None
+
+    async def _run(
+        self,
+        request: AgentRequest,
+        timezone: str | None,
+        trace: _Trace,
+        access: Access,
+        history: list,
+        writable: bool,
+    ) -> AgentReply:
         now = self._clock()
         local_now = now.astimezone(zone(timezone or self.default_timezone))
-        tools = dict(self.gateway.tools)
-        history = await self._storage.get_history(request.chat_id, limit=self._history_max_messages)
+        tools = access.tools
         messages: list[dict] = build_messages(
             AGENT,
-            history,
+            history[-2:],
             request.text,
             max_messages=self._history_max_messages,
             max_chars=self._history_max_chars,
         )
-        system_prompt = self._system_prompt(local_now, timezone)
+        system_prompt = self._system_prompt(local_now, timezone, access)
         messages[0] = {"role": "system", "content": system_prompt}
-        functions = [spec.as_openai_function() for spec in tools.values()] + [CLARIFY_TOOL]
+        functions = access.functions() + [CLARIFY_TOOL]
         last_data: tuple[str, dict] | None = None
         injection = False
 
         for _ in range(self._max_tool_calls + 1):
             try:
-                response = await self._llm.chat(
-                    messages, temperature=self._temperature, tools=functions
-                )
+                with span(access.component, "llm") as stage:
+                    response = await self._llm.chat(
+                        messages, temperature=self._temperature, tools=functions
+                    )
+                    stage.usage(self._llm.model, response)
             except LLMError:
                 # Данные уже получены: отвечаем по ним без модели, а не сообщаем о сбое.
                 fallback = last_data and tool_result_text(*last_data)
@@ -197,16 +331,29 @@ class Agent:
             if not response.tool_calls:
                 if trace.tool_calls == 0:
                     trace.reason = "инструменты не нужны: вопрос не требует внешних данных"
-                return AgentReply(_guard_leak(response.text, system_prompt, trace))
+                output = _guard_leak(response.text, system_prompt, trace)
+                if last_data and last_data[0] == "get_weather":
+                    output = weather_text(last_data[1]) + "\n" + self.lifestyle.advice(last_data[1])
+                elif not last_data and access.component == "lifestyle" and self.gateway.available:
+                    trace.action = "clarify"
+                    output = "Для какого города узнать погоду? Можно сохранить город через /city."
+                elif not last_data and access.component == "schedule" and self.gateway.available:
+                    trace.action = "clarify"
+                    output = "Уточните дату занятия или время и текст напоминания."
+                return AgentReply(output)
 
             call = response.tool_calls[0]
+            if call.name == CLARIFY and writable and not last_data:
+                explicit = self.schedule.weekday_reminder(request.text, local_now)
+                if explicit:
+                    call = ToolCall(call.id, "add_reminder", explicit)
             if call.name == CLARIFY:
                 reply = self._clarify(call.arguments, trace)
                 return AgentReply(_guard_leak(reply.text, system_prompt, trace))
             spec = tools.get(call.name)
             # Имя неизвестного инструмента — текст модели: в аудит и журнал его не пишем.
             trace.tools.append(call.name if spec is not None else "неизвестный инструмент")
-            trace.reason = trace.reason or _reason(response, spec)
+            trace.reason = trace.reason or _reason(spec)
             if spec is None:
                 trace.action, trace.validation = "rejected", "не пройдена: неизвестный инструмент"
                 trace.execution = "не выполнялось"
@@ -226,7 +373,7 @@ class Agent:
             trace.validation = "пройдена"
 
             if not spec.read_only:
-                if injection:
+                if injection or not writable or last_data is not None:
                     trace.action, trace.validation = "rejected", "не пройдена (injection_flagged)"
                     trace.execution = "не выполнялось"
                     return AgentReply(BLOCKED_TEXT)
@@ -237,7 +384,7 @@ class Agent:
             trace.action = "call_tool"
             trace.tool_calls += 1
             try:
-                data = await self.gateway.call_tool(spec.name, arguments)
+                data = await access.call(spec.name, arguments)
             except ToolCallError as exc:
                 trace.action, trace.execution = "error", f"ошибка ({exc.code})"
                 return AgentReply(TOOL_FAILED_TEXT.format(message=exc.message))
@@ -254,6 +401,10 @@ class Agent:
             if spec.name == "get_weather" and data.get("status") == "ambiguous":
                 trace.action = "clarify"
                 return AgentReply(tool_result_text(spec.name, data) or "")
+            if spec.name == "get_weather":
+                trace.facts = self.lifestyle.facts(data)
+            elif spec.name == "get_schedule":
+                trace.facts = self.schedule.facts(data)
             last_data = (spec.name, data)
             messages.append(_assistant_tool_call(call.id, spec.name, arguments))
             messages.append(_tool_message(call.id, spec.name, data))
@@ -281,7 +432,16 @@ class Agent:
         now: datetime,
         trace: _Trace,
     ) -> AgentReply:
+        # Время, названное прямо в сообщении, нельзя незаметно заменить в карточке.
+        stated = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", request.text)
+        moment = datetime.fromisoformat(arguments["remind_at"])
+        if stated and tuple(map(int, stated.groups())) != (moment.hour, moment.minute):
+            trace.action, trace.validation = "rejected", "не совпадает время"
+            return AgentReply("Время не совпало с запросом. Уточните дату и время.")
+        if self.notifications is not None:
+            await self.notifications.remember_private(request.user_id, request.chat_id)
         action, created = await self._storage.prepare_action(
+            authorized_route="schedule",
             user_id=request.user_id,
             chat_id=request.chat_id,
             source_message_id=request.message_id,
@@ -295,7 +455,7 @@ class Agent:
         trace.execution = "ждёт подтверждения" if created else "повтор update: действие уже готово"
         return AgentReply(confirmation_text(action), action)
 
-    def _system_prompt(self, local_now: datetime, timezone: str | None) -> str:
+    def _system_prompt(self, local_now: datetime, timezone: str | None, access: Access) -> str:
         if timezone:
             zone_line = f"Часовой пояс пользователя: {timezone} ({format_offset(local_now)})."
         else:
@@ -304,7 +464,7 @@ class Agent:
                 f"({format_offset(local_now)}). Для напоминаний его нужно задать командой "
                 "/timezone."
             )
-        available = ", ".join(self.gateway.tools) if self.gateway.available else ""
+        available = ", ".join(access.tools) if self.gateway.available else ""
         tools_line = (
             f"Доступные инструменты: {available}."
             if available
@@ -319,6 +479,10 @@ class Agent:
             for offset, day in enumerate(days)
         )
         return AGENT.system_prompt.format(
+            specialty={
+                "schedule": self.schedule.instructions,
+                "lifestyle": self.lifestyle.instructions,
+            }.get(access.component, "Ответь без инструментов."),
             now=f"{local_now:%Y-%m-%d %H:%M}",
             weekday=WEEKDAYS[local_now.weekday()],
             calendar=calendar,
@@ -350,7 +514,15 @@ class Agent:
         return await self._storage.last_message_event(user_id)
 
     async def current_week(self) -> dict:
-        return await self.gateway.read_resource(WEEK_RESOURCE)
+        return checked(await Access(self.gateway, "schedule").read(WEEK_RESOURCE))
+
+    async def trace_text(self, user_id: int, value: str) -> str:
+        try:
+            trace_id = None if value == "last" else uuid.UUID(value)
+        except ValueError:
+            return "Используйте /trace last или /trace <UUID>."
+        found = await self._storage.get_trace(user_id, trace_id)
+        return found.render() if found else "Трасса не найдена."
 
     # --- Кнопки подтверждения ---------------------------------------------------------
 
@@ -360,9 +532,15 @@ class Agent:
         """Выполняет подтверждённое действие. action в ответе — кнопки ещё нужны (повтор)."""
         started = time.monotonic()
         trace = _Trace(action="call_tool", reason="пользователь подтвердил действие")
+        operation = Trace(user_id, target="schedule")
         try:
-            return await self._confirm(action_id, user_id, chat_id, trace)
+            with recording(operation), span("schedule", "confirm") as stage:
+                reply = await self._confirm(action_id, user_id, chat_id, trace)
+                if trace.action != "call_tool":
+                    stage.fail("not_confirmed")
+                return reply
         finally:
+            await operation.save(self._storage)
             await self._audit(user_id, request_id, "confirm", trace, started)
 
     async def _confirm(
@@ -374,6 +552,22 @@ class Agent:
         )
         if action is None:
             return AgentReply(await self._explain_unclaimed(action_id, user_id, now, trace))
+        access = Access(self.gateway, "schedule")
+        if (
+            action.authorized_route != "schedule"
+            or action.user_id != user_id
+            or action.chat_id != chat_id
+            or not action.confirmed_at
+            or action.tool != "add_reminder"
+            or set(action.arguments) != {"text", "remind_at"}
+        ):
+            await self._storage.finish_action(action.id, status="failed")
+            trace.action = "rejected"
+            return AgentReply("Нужно заново запросить напоминание.")
+        if action.tool not in access.tools:
+            await self._storage.finish_action(action.id, status="pending")
+            trace.action = "error"
+            return AgentReply("Инструмент недоступен. Повторите подтверждение позже.", action)
         trace.tools.append(action.tool)
         trace.args.append(summarize(action.arguments, action.timezone))
         trace.validation = "пройдена"
@@ -386,8 +580,8 @@ class Agent:
         trace.tool_calls = 1
         try:
             try:
-                result = await self.gateway.call_tool(
-                    action.tool, action.arguments, meta={trust.META_KEY: token}
+                result = await access.call(
+                    action.tool, action.arguments, confirmation={trust.META_KEY: token}
                 )
             except ToolCallError as exc:
                 trace.action, trace.execution = "error", f"ошибка ({exc.code})"
@@ -478,7 +672,7 @@ class Agent:
             await self._storage.add_event(user_id, event)
         except Exception:
             # Сбой аудита не должен отменять ответ пользователю; в журнал — без ID.
-            logger.exception("Агент %s: не удалось записать событие аудита", request_id)
+            logger.error("Агент %s: не удалось записать событие аудита", request_id)
         logger.info(
             "Агент %s: %s, инструменты: %s, вызовов MCP: %d, проверка: %s, выполнение: %s, %d мс",
             request_id,
@@ -515,10 +709,8 @@ def _guard_leak(text: str, system_prompt: str, trace: _Trace) -> str:
     return PROMPT_LEAK_TEXT
 
 
-def _reason(response: LLMResponse, spec: ToolSpec | None) -> str:
-    """Краткое объяснение выбора: пояснение модели, если она его дала, иначе назначение."""
-    if response.text:
-        return " ".join(response.text.split())[:200]
+def _reason(spec: ToolSpec | None) -> str:
+    """Краткое назначение инструмента без свободного текста модели."""
     if spec is None:
         return "модель предложила инструмент, которого нет у сервера"
     return f"нужны данные инструмента: {spec.summary.lower()}"

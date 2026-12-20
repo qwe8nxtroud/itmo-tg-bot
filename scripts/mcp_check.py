@@ -2,7 +2,7 @@
 
 Скрипт — посторонний MCP-клиент: он запускает `python -m mcp_server` по stdio без секрета
 доверенного контекста и без доступа к БД бота, проходит обнаружение возможностей и
-вызывает инструменты. Ожидаемые результаты: три инструмента со схемами, один ресурс,
+вызывает инструменты. Ожидаемые результаты: четыре инструмента, два ресурса,
 расписание и неделя читаются, а прямой вызов add_reminder и лишний аргумент owner_id
 отклоняются. Код возврата 0 — все ожидания выполнены.
 """
@@ -55,16 +55,33 @@ async def check(weather_city: str | None) -> list[str]:
                 for tool in tools
             ],
         )
-        if {tool.name for tool in tools} != {"get_weather", "get_schedule", "add_reminder"}:
-            failures.append("ожидались три инструмента")
+        if {tool.name for tool in tools} != {
+            "get_weather",
+            "get_schedule",
+            "add_reminder",
+            "search_materials",
+        }:
+            failures.append("ожидались четыре инструмента")
         if not all(tool.output_schema for tool in tools):
             failures.append("у каждого инструмента должна быть outputSchema")
 
         resources = (await client.list_resources()).resources
         show("resources/list", [{"uri": str(r.uri), "mimeType": r.mime_type} for r in resources])
-        if [str(r.uri) for r in resources] != ["schedule://current-week"]:
-            failures.append("ожидался ресурс schedule://current-week")
+        if {str(r.uri) for r in resources} != {"schedule://current-week", "materials://catalog"}:
+            failures.append("нужны ресурсы недели и учебных материалов")
 
+        catalog = await client.read_resource("materials://catalog")
+        docs = json.loads(catalog.contents[0].text)["documents"]
+        show("resources/read materials://catalog", [d["document_id"] for d in docs])
+        found = await client.call_tool("search_materials", {"query": "MCP", "limit": 1})
+        if (
+            found.is_error
+            or not found.structured_content["matches"]
+            or found.structured_content["matches"][0]["document_id"] != "mcp"
+        ):
+            failures.append("Не получен документ о MCP")
+        else:
+            show("tools/call search_materials", found.structured_content["matches"][0]["title"])
         today = date.today().isoformat()
         result = await client.call_tool("get_schedule", {"date": today})
         show(f"tools/call get_schedule {today}", result.structured_content)

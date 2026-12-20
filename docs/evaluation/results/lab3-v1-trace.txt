@@ -1,0 +1,7 @@
+Трасса 10a9f416-f3c0-49a2-8581-0b67b51aee12
+Маршрут — knowledge
+1. router · classify · 565 мс · success
+2. supervisor · validate_route · 0 мс · success
+3. knowledge · answer · 11 мс · success
+4. knowledge · resources/read · 4 мс · success
+5. knowledge · tools/call · search_materials · 7 мс · success

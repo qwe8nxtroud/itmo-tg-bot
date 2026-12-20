@@ -91,7 +91,8 @@ def tools_text(tools: dict[str, ToolSpec], resources: dict[str, ResourceSpec]) -
     if resources:
         lines.append("\nРесурсы:")
         lines.extend(
-            f"• {item.uri} — {item.description.rstrip('.').lower() or item.name} (/week)"
+            f"• {item.uri} — {item.description.rstrip('.').lower() or item.name}"
+            + (" (/week)" if item.uri == "schedule://current-week" else "")
             for item in resources.values()
         )
     return "\n".join(lines)

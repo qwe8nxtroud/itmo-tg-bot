@@ -10,12 +10,9 @@
 
 import asyncio
 import os
-import secrets
 import uuid
 from datetime import timedelta
-from urllib.parse import urlsplit
 
-import asyncpg
 import pytest
 
 from app.agent import Agent, AgentRequest
@@ -23,7 +20,7 @@ from app.assistant import Assistant
 from app.mcp_client import McpGateway
 from app.storage import AgentEvent, Storage, apply_migrations
 from mcp_server.errors import ToolFailure
-from mcp_server.reminders import PgConfig, PgReminderStore, insert_reminder
+from mcp_server.reminders import PgReminderStore, insert_reminder
 from tests.conftest import ALICE, BOB
 from tests.fakes import TRUST_SECRET, Clock, FakeLLM, build_test_server, call
 
@@ -48,50 +45,6 @@ CREATE TABLE dialog_messages (
 """
 
 
-@pytest.fixture
-async def pg_config(request) -> PgConfig:
-    """Пустая база: временная на готовом сервере или в собственном контейнере."""
-    dsn = os.environ.get("TEST_POSTGRES_DSN")
-    if not dsn:
-        settings, *_ = request.getfixturevalue("database")
-        yield PgConfig(
-            settings.postgres_host,
-            settings.postgres_port,
-            settings.postgres_db,
-            settings.postgres_user,
-            settings.postgres_password,
-        )
-        return
-    parts = urlsplit(dsn)
-    name = "itmo_lab2_" + secrets.token_hex(4)
-    admin = await asyncpg.connect(dsn)
-    await admin.execute(f'CREATE DATABASE "{name}"')
-    try:
-        yield PgConfig(
-            parts.hostname, parts.port or 5432, name, parts.username, parts.password or ""
-        )
-    finally:
-        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
-        await admin.close()
-
-
-@pytest.fixture
-async def pool(pg_config):
-    pool = await asyncpg.create_pool(
-        host=pg_config.host,
-        port=pg_config.port,
-        database=pg_config.database,
-        user=pg_config.user,
-        password=pg_config.password,
-        min_size=1,
-        max_size=10,
-    )
-    try:
-        yield pool
-    finally:
-        await pool.close()
-
-
 async def test_migrations_upgrade_lab1_database_and_are_idempotent(pool):
     # Arrange: база в состоянии ЛР1 (таблицы без schema_migrations) с данными.
     await pool.execute(LAB1_SCHEMA)
@@ -102,7 +55,7 @@ async def test_migrations_upgrade_lab1_database_and_are_idempotent(pool):
     first = await apply_migrations(pool)
     second = await apply_migrations(pool)
     # Assert
-    assert (first, second) == (["001_lab1", "002_lab2"], [])
+    assert (first, second) == (["001_lab1", "002_lab2", "003_notifications", "004_traces"], [])
     assert await pool.fetchval("SELECT mode FROM user_settings WHERE chat_id = 1") == "quiz"
     tables = {
         row["tablename"]
@@ -169,7 +122,8 @@ async def test_concurrent_double_confirmation_creates_one_reminder_pg(pool, pg_c
     gateway = McpGateway(server, trust_secret=TRUST_SECRET)
     await gateway.start(wait=10)
     llm = FakeLLM(
-        call("add_reminder", {"text": "сдать отчёт", "remind_at": "2026-10-13T18:30:00+03:00"})
+        '{"target":"schedule","confidence":0.95}',
+        call("add_reminder", {"text": "сдать отчёт", "remind_at": "2026-10-13T18:30:00+03:00"}),
     )
     assistant = Assistant(storage, llm, history_max_messages=20, history_max_chars=12000)  # type: ignore[arg-type]
     agent = Agent(
@@ -185,7 +139,12 @@ async def test_concurrent_double_confirmation_creates_one_reminder_pg(pool, pg_c
     try:
         await storage.set_timezone(ALICE, "Europe/Moscow")
         reply = await agent.reply(
-            AgentRequest(user_id=ALICE, chat_id=ALICE, message_id=1, text="Напомни…")
+            AgentRequest(
+                user_id=ALICE,
+                chat_id=ALICE,
+                message_id=1,
+                text="Напомни завтра в 18:30 сдать отчёт",
+            )
         )
         # Act: пять одновременных нажатий «Подтвердить»
         presses = await asyncio.gather(

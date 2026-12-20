@@ -321,9 +321,4 @@ def _describe(exc: BaseException) -> str:
     """Причина сбоя для журнала: anyio заворачивает исходную ошибку в группу исключений."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
-    return f"{type(exc).__name__}: {_short(exc)}"
-
-
-def _short(exc: BaseException) -> str:
-    text = " ".join(str(exc).split())
-    return text[:200] if text else "без описания"
+    return type(exc).__name__

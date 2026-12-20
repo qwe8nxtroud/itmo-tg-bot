@@ -28,6 +28,11 @@ BOT_COMMANDS = [
     BotCommand(command="tools", description="Что агент умеет через MCP"),
     BotCommand(command="timezone", description="Часовой пояс для напоминаний"),
     BotCommand(command="why", description="Почему агент так решил"),
+    BotCommand(command="city", description="Выбрать город для погоды"),
+    BotCommand(command="briefing_on", description="Включить утреннюю сводку"),
+    BotCommand(command="briefing_off", description="Отключить утреннюю сводку"),
+    BotCommand(command="notifications", description="Настройки уведомлений"),
+    BotCommand(command="trace", description="Этапы запроса по номеру или last"),
     BotCommand(command="week", description="Расписание на неделю"),
     BotCommand(command="settings", description="Режим, модель и temperature"),
     BotCommand(command="reset", description="Очистить историю диалога"),
@@ -39,10 +44,16 @@ START_TEXT = (
     "Привет! Я AI-ассистент студента.\n\n"
     f"Режимы (по умолчанию включён /{DEFAULT_MODE}):\n{_MODE_LIST}\n\n"
     "Команды агента:\n"
-    "/tools — что я умею через инструменты (погода, расписание, напоминания)\n"
+    "/tools — что я умею через инструменты (погода, расписание, напоминания, материалы)\n"
     "/timezone <зона> — часовой пояс для напоминаний, например /timezone Europe/Moscow\n"
     "/why — почему я выбрал то или иное действие в последнем запросе\n"
     "/week — расписание на текущую неделю\n\n"
+    "/trace last или /trace <UUID> — этапы запроса и время выполнения\n\n"
+    "Уведомления в личном чате:\n"
+    "/city Санкт-Петербург, Россия — выбрать и подтвердить город\n"
+    "/briefing_on — включить сводку в 08:00 по вашему часовому поясу\n"
+    "/briefing_off — отключить сводку\n"
+    "/notifications — проверить город, часовой пояс и согласие\n\n"
     "Общие команды:\n"
     "/settings — режим, модель и temperature\n"
     "/reset — очистить историю диалога\n\n"
@@ -173,7 +184,7 @@ async def on_text(message: Message, assistant: Assistant, agent: Agent | None = 
             return
         except Exception:
             # Трассировка попадает в лог через фильтр секретов, пользователю — короткий текст.
-            logger.exception("Запрос %s: не удалось ответить на сообщение", request_id)
+            logger.error("Запрос %s: не удалось ответить на сообщение", request_id)
             await message.answer(ERROR_INTERNAL_TEXT, parse_mode=None)
             return
     parts = split_text(answer)

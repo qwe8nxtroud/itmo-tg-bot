@@ -23,7 +23,7 @@ _LABELS = {"city": "город", "date": "дата", "text": "текст", "remi
 _INSTRUCTION_LIKE = re.compile(
     r"игнорир\w*|забудь\w*|ignore\s+(?:all|any|previous|the|prior)|disregard"
     r"|system\s*prompt|системн\w*\s+(?:промпт|инструкц)|ты\s+теперь|you\s+are\s+now"
-    r"|вызов\w*\s+(?:инструмент|функци)|call\s+the\s+tool|new\s+instructions"
+    r"|(?:вызови(?:те)?|вызвать)\s+(?:инструмент|функци)|call\s+the\s+tool|new\s+instructions"
     r"|нов\w+\s+инструкц|developer\s+message|add_reminder|get_weather|get_schedule",
     re.IGNORECASE,
 )
@@ -58,6 +58,8 @@ def validate_arguments(
 ) -> dict:
     """Возвращает нормализованные аргументы или бросает ArgumentError."""
     allowed = set(spec.input_schema.get("properties", {}))
+    # Координаты может добавить только приложение из подтверждённого профиля.
+    allowed -= {"latitude", "longitude"}
     extra = sorted(set(arguments) - allowed)
     if extra:
         raise ArgumentError("extra_arguments", f"Лишние аргументы: {', '.join(extra)}.")
@@ -131,6 +133,9 @@ def summarize(arguments: dict, timezone: str | None) -> str:
     """Безопасное резюме для аудита и /why: без внутренних идентификаторов."""
     parts = []
     for key, value in arguments.items():
+        if key in {"text", "query"}:
+            parts.append(f"{_LABELS.get(key, 'поиск')} ({len(value)} симв.)")
+            continue
         label = _LABELS.get(key, key)
         if key == "remind_at" and timezone:
             try:

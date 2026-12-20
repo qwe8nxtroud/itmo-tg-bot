@@ -1,0 +1,7 @@
+Трасса 27efe882-d6e9-4b24-8f3d-80d853cf01ca
+Маршрут — knowledge
+1. router · classify · 640 мс · success
+2. supervisor · validate_route · 0 мс · success
+3. knowledge · answer · 11 мс · success
+4. knowledge · resources/read · 2 мс · success
+5. knowledge · tools/call · search_materials · 9 мс · success
