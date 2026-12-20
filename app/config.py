@@ -43,6 +43,7 @@ class Settings:
     weather_timeout_seconds: float = 5.0
     mcp_call_timeout_seconds: float = 30.0
     agent_temperature: float = 0.2
+    fast_schedule: bool = False
     default_timezone: str = "Europe/Moscow"
 
     @classmethod
@@ -159,6 +160,10 @@ class Settings:
             except ValueError:
                 raise ConfigError(f"{key}: нужно число от 0 до 1.") from None
 
+        fast_schedule = value("FAST_SCHEDULE", "0").strip()
+        if fast_schedule not in {"0", "1"}:
+            raise ConfigError("FAST_SCHEDULE: укажите 0 или 1.")
+
         return cls(
             bot_token=token,
             postgres_password=password,
@@ -182,5 +187,6 @@ class Settings:
             weather_timeout_seconds=positive_float("WEATHER_TIMEOUT_SECONDS", "5"),
             mcp_call_timeout_seconds=positive_float("MCP_CALL_TIMEOUT_SECONDS", "30"),
             agent_temperature=unit_interval("AGENT_TEMPERATURE", "0.2"),
+            fast_schedule=fast_schedule == "1",
             default_timezone=default_zone,
         )

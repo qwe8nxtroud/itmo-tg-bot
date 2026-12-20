@@ -281,3 +281,66 @@ async def test_general_refinement(text, expected):
 
     route = refine_general(text, RouteDecision(target="general", confidence=0.8))
     assert route.target == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "day"),
+    [
+        ("Пары на сегодня", "12.10.2026"),
+        ("Когда сегодня начинается первая пара?", "12.10.2026"),
+        ("Какие пары у меня завтра?", "13.10.2026"),
+        ("Покажи расписание на послезавтра.", "14.10.2026"),
+    ],
+)
+async def test_quick_day_after_midnight_uses_local_date_and_mcp(make_env, text, day):
+    env = await make_env('{"target":"general","confidence":0.95}', target=None, timezone=None)
+    env.agent.fast_schedule = True
+    env.clock.now = env.clock.now.replace(day=11, hour=21, minute=30)
+    reply = await env.say(text)
+    assert day in reply.text
+    assert env.storage.traces[-1].target == "schedule"
+    assert (await env.last_event()).tools == "get_schedule"
+    assert len(env.llm.calls) == 1
+
+
+async def test_relative_reminder_one_generation_and_explicit_confirmation(make_env):
+    env = await make_env('{"target":"schedule","confidence":0.95}', target=None)
+    env.agent.fast_schedule = True
+    reply = await env.say("Напомни завтра в 18:30 отправить отчёт.")
+    assert reply.action.arguments == {
+        "text": "отправить отчёт",
+        "remind_at": "2026-10-13T18:30:00+03:00",
+    }
+    assert len(env.llm.calls) == 1 and not env.reminders.rows
+    await env.confirm(reply.action.id)
+    assert len(env.reminders.rows) == 1
+
+
+@pytest.mark.parametrize(
+    ("tz", "text", "error"),
+    [
+        (None, "Напомни завтра в 18:30 про тест", "timezone_not_set"),
+        ("Europe/Moscow", "Напомни сегодня в 08:00 про тест", "past_time"),
+    ],
+)
+async def test_fast_schedule_keeps_time_validation(make_env, tz, text, error):
+    env = await make_env(timezone=tz)
+    env.agent.fast_schedule = True
+    reply = await env.say(text)
+    assert reply.action is None and not env.storage.actions and not env.reminders.rows
+    assert error in (await env.last_event()).validation
+
+
+async def test_fast_schedule_does_not_override_uncertain_route(make_env):
+    env = await make_env('{"target":"general","confidence":0.4}', target=None)
+    env.agent.fast_schedule = True
+    assert (await env.say("Какие пары завтра?")).text == CLARIFICATION
+    assert not any(s.tool_name for s in env.storage.traces[-1].spans)
+
+
+async def test_model_cannot_replace_tomorrow_with_today(make_env):
+    today = {"text": "проверить почту", "remind_at": "2026-10-12T18:30:00+03:00"}
+    env = await make_env(call("add_reminder", today))
+    reply = await env.say("Напомни завтра в 18:30 проверить почту.")
+    assert reply.text.startswith("Дата не совпала")
+    assert reply.action is None and not env.storage.actions and not env.reminders.rows

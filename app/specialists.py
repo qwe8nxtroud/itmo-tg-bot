@@ -13,6 +13,7 @@ from app.contracts import (
 )
 from app.mcp_client import ToolCallError
 from app.presenters import schedule_text, weather_text, week_text
+from app.routing import RELATIVE_DAYS
 from app.tool_args import neutralize
 
 BASE = "https://github.com/qwe8nxtroud/itmo-tg-bot/blob/lab3/"
@@ -31,6 +32,25 @@ class ScheduleAgent:
         "Работай только с занятиями и напоминаниями. Для расписания вызови get_schedule. "
         "Предлагай add_reminder только по явной просьбе пользователя и с точным временем."
     )
+
+    @staticmethod
+    def relative_reminder(text: str, now: datetime) -> dict | None:
+        """Разбираем явные дату и время из сообщения пользователя в его зоне."""
+        match = re.fullmatch(
+            r"напомни(?:те)?\s+(?:мне\s+)?(сегодня|завтра|послезавтра)\s+"
+            r"(?:в\s+)?([01]?\d|2[0-3]):([0-5]\d)\s+(.+)",
+            text.strip(),
+            re.I,
+        )
+        if not match:
+            return None
+        day, hour, minute, body = match.groups()
+        if re.search(r"\d+:\d+|\b(?:сегодня|завтра|послезавтра|напомни(?:те)?)\b", body, re.I):
+            return None
+        when = (now + timedelta(days=RELATIVE_DAYS[day.lower()])).replace(
+            hour=int(hour), minute=int(minute), second=0, microsecond=0
+        )
+        return {"text": body.rstrip("."), "remind_at": when.isoformat()}
 
     @staticmethod
     def weekday_reminder(text: str, now: datetime) -> dict | None:

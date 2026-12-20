@@ -174,6 +174,7 @@ def test_missing_llm_setting_has_safe_error(tmp_path, missing):
         ("HISTORY_MAX_MESSAGES", "0"),
         ("HISTORY_MAX_MESSAGES", "many"),
         ("HISTORY_MAX_CHARS", "-5"),
+        ("FAST_SCHEDULE", "sometimes"),
     ],
 )
 def test_invalid_llm_and_history_values_name_the_variable(tmp_path, key, value):
@@ -196,6 +197,7 @@ def test_llm_settings_are_normalized(tmp_path):
         "HISTORY_MAX_MESSAGES": "6",
         "HISTORY_MAX_CHARS": "3000",
         "LLM_TIMEOUT_SECONDS": "2.5",
+        "FAST_SCHEDULE": "1",
     }
     # Act
     config = Settings.load(tmp_path / ".env", environ=environ)
@@ -204,6 +206,7 @@ def test_llm_settings_are_normalized(tmp_path):
     assert config.llm_max_tokens == 0
     assert (config.history_max_messages, config.history_max_chars) == (6, 3000)
     assert config.llm_timeout_seconds == 2.5
+    assert config.fast_schedule is True
 
 
 def test_logging_hides_llm_key_and_proxy_password(settings):

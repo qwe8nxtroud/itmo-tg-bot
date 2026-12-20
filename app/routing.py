@@ -62,9 +62,32 @@ CONCRETE = re.compile(
 )
 
 
+RELATIVE_DAYS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
+
+
+def lesson_day_offset(text: str) -> int | None:
+    """Запрос дня или начала занятий. Составные вопросы остаются модели."""
+    start = re.fullmatch(
+        r"(?:когда|во сколько)\s+(сегодня|завтра|послезавтра)\s+"
+        r"(?:(?:начинается|начн[её]тся)\s+первая пара|(?:начинаются|начнутся)\s+занятия)[?.!]?",
+        text.strip().lower(),
+    )
+    if start:
+        return RELATIVE_DAYS[start[1]]
+    match = re.fullmatch(
+        r"(?:(?:покажи(?:те)?|какие)\s+)?(?:у меня\s+)?"
+        r"(?:пары|занятия|расписание(?: занятий)?)\s+(?:у меня\s+)?(?:на\s+)?"
+        r"(сегодня|завтра|послезавтра)[?.!]?",
+        text.strip().lower(),
+    )
+    return RELATIVE_DAYS[match[1]] if match else None
+
+
 def refine_general(text: str, decision: RouteDecision) -> RouteDecision:
     if decision.target != "general" or decision.confidence < MIN_CONFIDENCE:
         return decision
+    if lesson_day_offset(text) is not None:
+        return RouteDecision(target="schedule", confidence=decision.confidence)
     if WEATHER.search(text) and CURRENT.search(text):
         return RouteDecision(target="lifestyle", confidence=decision.confidence)
     if BROAD.search(text) and not CONCRETE.search(text):

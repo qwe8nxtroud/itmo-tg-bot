@@ -25,7 +25,14 @@ from app.mcp_client import McpGateway, ToolCallError, ToolSpec
 from app.notification_store import NotificationStore
 from app.presenters import confirmation_text, reminder_created_text, tool_result_text, weather_text
 from app.prompts import AGENT
-from app.routing import CLARIFICATION, MIN_CONFIDENCE, PROTECTED, Router, reminder_intent
+from app.routing import (
+    CLARIFICATION,
+    MIN_CONFIDENCE,
+    PROTECTED,
+    Router,
+    lesson_day_offset,
+    reminder_intent,
+)
 from app.specialists import KnowledgeAgent, LifestyleAgent, ScheduleAgent, checked
 from app.storage import AgentEvent, PendingAction, Storage
 from app.timezones import format_offset, normalize_timezone, zone
@@ -138,8 +145,10 @@ class Agent:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         default_timezone: str = "Europe/Moscow",
         notifications: NotificationStore | None = None,
+        fast_schedule: bool = False,
     ) -> None:
         self.router = Router(llm)
+        self.fast_schedule = fast_schedule
         self.schedule = ScheduleAgent()
         self.knowledge = KnowledgeAgent()
         self.lifestyle = LifestyleAgent()
@@ -235,6 +244,13 @@ class Agent:
                 if target == "knowledge":
                     result = await self.knowledge.answer(context, access)
                 elif (
+                    self.fast_schedule
+                    and target == "schedule"
+                    and (offset := lesson_day_offset(context.text)) is not None
+                ):
+                    today = context.occurred_at.astimezone(zone(context.timezone)).date()
+                    result = await self.schedule.day(access, today + timedelta(days=offset))
+                elif (
                     target == "schedule"
                     and re.search(r"недел", context.text, re.I)
                     and not reminder_intent(context.text, previous)
@@ -301,6 +317,18 @@ class Agent:
         now = self._clock()
         local_now = now.astimezone(zone(timezone or self.default_timezone))
         tools = access.tools
+        if self.fast_schedule and writable and "add_reminder" in tools:
+            explicit = self.schedule.relative_reminder(
+                request.text, local_now
+            ) or self.schedule.weekday_reminder(request.text, local_now)
+            if explicit is not None:
+                spec = tools["add_reminder"]
+                trace.tools.append(spec.name)
+                trace.reason = "дата и время указаны в запросе"
+                args = self._validate(spec, explicit, timezone, local_now, trace)
+                if isinstance(args, AgentReply):
+                    return args
+                return await self._prepare(request, spec, args, timezone, now, trace)
         messages: list[dict] = build_messages(
             AGENT,
             history[-2:],
@@ -361,16 +389,9 @@ class Agent:
                     "Агент %s: модель запросила неизвестный инструмент", request.request_id
                 )
                 return AgentReply(UNKNOWN_TOOL_TEXT)
-            try:
-                arguments = validate_arguments(
-                    spec, parse_arguments(call.arguments), timezone=timezone, now=local_now
-                )
-            except ArgumentError as exc:
-                trace.action, trace.validation = "rejected", f"не пройдена ({exc.code})"
-                trace.execution = "не выполнялось"
-                return AgentReply(BAD_ARGUMENTS_TEXT.format(message=exc.message))
-            trace.args.append(summarize(arguments, timezone))
-            trace.validation = "пройдена"
+            arguments = self._validate(spec, call.arguments, timezone, local_now, trace)
+            if isinstance(arguments, AgentReply):
+                return arguments
 
             if not spec.read_only:
                 if injection or not writable or last_data is not None:
@@ -413,6 +434,20 @@ class Agent:
         logger.warning("Агент %s: превышен лимит вызовов инструментов", request.request_id)
         return AgentReply(LIMIT_TEXT)
 
+    @staticmethod
+    def _validate(
+        spec: ToolSpec, raw: object, timezone: str | None, now: datetime, trace: _Trace
+    ) -> dict | AgentReply:
+        try:
+            args = validate_arguments(spec, parse_arguments(raw), timezone=timezone, now=now)
+        except ArgumentError as exc:
+            trace.action, trace.validation = "rejected", f"не пройдена ({exc.code})"
+            trace.execution = "не выполнялось"
+            return AgentReply(BAD_ARGUMENTS_TEXT.format(message=exc.message))
+        trace.args.append(summarize(args, timezone))
+        trace.validation = "пройдена"
+        return args
+
     def _clarify(self, raw: object, trace: _Trace) -> AgentReply:
         trace.action, trace.reason = "clarify", "не хватает данных для действия"
         try:
@@ -435,6 +470,16 @@ class Agent:
         # Время, названное прямо в сообщении, нельзя незаметно заменить в карточке.
         stated = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", request.text)
         moment = datetime.fromisoformat(arguments["remind_at"])
+        if timezone:
+            stated_date = self.schedule.relative_reminder(
+                request.text, now.astimezone(zone(timezone))
+            )
+            if (
+                stated_date
+                and datetime.fromisoformat(stated_date["remind_at"]).date() != moment.date()
+            ):
+                trace.action, trace.validation = "rejected", "не совпадает дата"
+                return AgentReply("Дата не совпала с запросом. Уточните дату и время.")
         if stated and tuple(map(int, stated.groups())) != (moment.hour, moment.minute):
             trace.action, trace.validation = "rejected", "не совпадает время"
             return AgentReply("Время не совпало с запросом. Уточните дату и время.")

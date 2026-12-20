@@ -85,6 +85,7 @@ async def run(settings: Settings) -> None:
             history_max_messages=settings.history_max_messages,
             history_max_chars=settings.history_max_chars,
             default_timezone=settings.default_timezone,
+            fast_schedule=settings.fast_schedule,
             notifications=notifications,
         )
         async with asyncio.timeout(30):
