@@ -13,7 +13,11 @@ app/                    Telegram-приложение (MCP-хост)
   assistant.py          режимы ЛР1: сборка запроса и история
   llm.py                OpenAI-совместимый Chat Completions (+ tools)
   mcp_client.py         MCP-клиент: супервизор соединения, вызовы, ошибки
-  storage.py            весь SQL и раннер миграций
+  storage.py            миграции, диалоги, подтверждения и трассы
+  routing.py            проверка маршрута вместе с contracts.py и agent.py
+  specialists.py        специалисты, права задаёт access.py
+  notification_store.py настройки уведомлений и SQL очереди
+  notifications.py      исполнитель, сборка сводки в briefing.py
   tool_args.py          проверка аргументов, резюме для аудита, скрытие «команд»
   presenters.py         тексты ответов
   prompts.py            системные инструкции режимов
@@ -32,7 +36,7 @@ docs/                   документация, спецификация, эк
 uv venv -p 3.12 .venv
 uv pip install -p .venv/bin/python -r requirements-dev.txt   # или python -m pip install -r …
 
-.venv/bin/python -m pytest -q                     # 240+ офлайн-тестов, ~4 с
+.venv/bin/python -m pytest -q                     # офлайн-тесты
 .venv/bin/python -m ruff check .
 .venv/bin/python -m ruff format --check .
 .venv/bin/python -m pip check                     # или uv pip check -p .venv/bin/python
@@ -46,7 +50,7 @@ TEST_POSTGRES_DSN=postgresql://user:pass@127.0.0.1:5432/postgres \
   .venv/bin/python -m pytest -m integration -v                       # готовый сервер
 ```
 
-Во втором варианте тесты ЛР2 создают временную базу и удаляют её после себя. Тесты ЛР1
+Во втором варианте тесты ЛР2 и ЛР3 создают временную базу и удаляют её после себя. Тесты ЛР1
 требуют Docker: они останавливают и запускают контейнер.
 
 CI (`.github/workflows`) на каждый push запускает ruff, `pip check` и pytest на Ubuntu,

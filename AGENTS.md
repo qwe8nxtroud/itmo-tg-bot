@@ -10,7 +10,7 @@ Python 3.12, aiogram 3, asyncpg + PostgreSQL, MCP Python SDK 2.x.
 | `app/` | Telegram-приложение (MCP-хост): конфигурация, LLM-клиент, сервисы, хранилище |
 | `app/handlers/` | Обработчики Telegram. Только разбор update и отправка ответа, без бизнес-логики и SQL |
 | `app/migrations/` | SQL-миграции, применяются по порядку номера при старте бота |
-| `mcp_server/` | MCP-сервер: инструменты `get_weather`, `get_schedule`, `add_reminder`, ресурс `schedule://current-week` |
+| `mcp_server/` | MCP-сервер: инструменты `get_weather`, `get_schedule`, `add_reminder`, `search_materials`, ресурсы недели и каталога |
 | `data/schedule.json` | Обезличенное учебное расписание (без персональных данных) |
 | `scripts/` | Локальный запуск, деплой, независимая проверка MCP, эксперименты |
 | `tests/` | Автотесты: офлайн по умолчанию, `-m integration` — на PostgreSQL |
@@ -36,12 +36,12 @@ bash scripts/deploy_server.sh <ssh-хост>          # деплой на сер
   MCP и схемах инструментов.
 - **Сервисы** (`app/assistant.py`, `app/agent.py`) собирают контекст, вызывают модель и
   проверяют решения. Агент получает схемы только из MCP-обнаружения.
-- **Хранилище** (`app/storage.py`) — все SQL-запросы приложения, только параметризованные
+- **Хранилище** (`app/storage.py`, `app/notification_store.py`) — все SQL-запросы приложения, только параметризованные
   (`$1`, `$2`). Сервер MCP пишет только в таблицу `reminders`.
 - **MCP-клиент** (`app/mcp_client.py`) — единственное место работы с MCP-сессией. Ошибки
   он приводит к `ToolCallError(code, message)`.
-- **MCP-сервер** (`mcp_server/`) не импортирует `app/`. Общий с приложением только модуль
-  подписи доверенного контекста `mcp_server/trust.py`.
+- **MCP-сервер** (`mcp_server/`) не импортирует `app/`. Общие части — подпись доверенного контекста
+  `mcp_server/trust.py` и геокодер `resolve_city` с типом ошибки `ToolFailure`.
 - Владелец, чат и ключ идемпотентности берутся из Telegram update, а не из ответа модели.
 
 ## Миграции и переменные окружения
